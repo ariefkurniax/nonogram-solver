@@ -31,12 +31,12 @@ const EMPTY = 2;
 // under the 60 s wall even if every puzzle burns its full cap on a slower
 // grader. Pass 1 gives each puzzle an area-scaled cap; pass 2 shares what
 // the solved puzzles left behind among the unsolved ones.
-const GLOBAL_WORK_CAP = 1250000000;
+const GLOBAL_WORK_CAP = 1050000000;
 const PASS1_PER_AREA = 70000;
 const PASS1_MAX = 170000000;
 // Cumulative local-search cap per puzzle: past this, extra flips barely
 // improve the hint grid, so the budget belongs to exact search.
-const MC_WORK_CAP = 60000000;
+const MC_WORK_CAP = 90000000;
 // The Luby sequence (1, 1, 2, 1, 1, 2, 4, ...) scales restart allowances
 // in exact search, mixing short and long restarts.
 function luby(i) {
@@ -516,11 +516,12 @@ function search(puz, state, work, hint, salt, assumptions, assumptionsAsDecision
   const targetPhase = new Int8Array(N);
   let targetUnknowns = Infinity;
   let entryUnknowns = 0;
-  // Per-line solve cache keyed by line version: probing re-solves the same
-  // lines with unchanged states constantly, and a version check is far
-  // cheaper than the DP.
+  // Per-line solve cache keyed by a hash of the line's exact cell states
+  // (verified against a stored snapshot, so collisions cannot corrupt
+  // results): probing re-solves the same lines with unchanged states
+  // constantly, and hashing is far cheaper than the DP.
   const lineCache = [];
-  for (let li = 0; li < L; li++) lineCache.push({ ver: -1, forced: [], contra: false });
+  for (let li = 0; li < L; li++) lineCache.push(new Map());
   const tCell = [];
   const tVal = [];
   const tReason = []; // per trail entry: array of reason lits, or null for a decision
@@ -602,34 +603,39 @@ function search(puz, state, work, hint, salt, assumptions, assumptionsAsDecision
       lineDirty[li] = 0;
       const line = puz.lines[li];
       const cache = lineCache[li];
-      let forced;
-      if (cache.ver === lineVer[li]) {
-        work.used += line.cells.length;
-        if (cache.contra) {
-          const seed = [];
-          for (let i = 0; i < line.cells.length; i++) {
-            const idx = line.cells[i];
-            if (grid[idx] !== UNKNOWN) seed.push(litId(idx, grid[idx]));
-          }
-          conflict = { seed };
-          return;
+      let hash = 2166136261;
+      for (let i = 0; i < line.cells.length; i++) {
+        hash ^= grid[line.cells[i]] + 1;
+        hash = Math.imul(hash, 16777619);
+      }
+      work.used += line.cells.length * 3;
+      let forced = null;
+      let contra = false;
+      const hit = cache.get(hash);
+      if (hit) {
+        let same = true;
+        for (let i = 0; i < line.cells.length; i++) {
+          if (hit.state[i] !== grid[line.cells[i]]) { same = false; break; }
         }
-        forced = cache.forced;
-      } else {
+        if (same) { forced = hit.forced; contra = hit.contra; }
+      }
+      if (forced === null) {
         forced = [];
         const ok = solveLineAssignments(line, grid, forced, work);
-        cache.ver = lineVer[li];
-        cache.contra = !ok;
-        cache.forced = forced;
-        if (!ok) {
-          const seed = [];
-          for (let i = 0; i < line.cells.length; i++) {
-            const idx = line.cells[i];
-            if (grid[idx] !== UNKNOWN) seed.push(litId(idx, grid[idx]));
-          }
-          conflict = { seed };
-          return;
+        contra = !ok;
+        const state = new Int8Array(line.cells.length);
+        for (let i = 0; i < line.cells.length; i++) state[i] = grid[line.cells[i]];
+        if (cache.size >= 16) cache.clear();
+        cache.set(hash, { state, forced, contra });
+      }
+      if (contra) {
+        const seed = [];
+        for (let i = 0; i < line.cells.length; i++) {
+          const idx = line.cells[i];
+          if (grid[idx] !== UNKNOWN) seed.push(litId(idx, grid[idx]));
         }
+        conflict = { seed };
+        return;
       }
       if (forced.length === 0) continue;
       // Reason for each forced cell: the line-mates assigned before this
@@ -701,7 +707,7 @@ function search(puz, state, work, hint, salt, assumptions, assumptionsAsDecision
     for (;;) {
       const pending = [];
       for (const q of reasonLits) {
-        work.used++;
+        work.used += 4;
         const cell = q >> 1;
         if (seen[cell]) continue;
         const lvl = levelOf[cell];
@@ -749,7 +755,7 @@ function search(puz, state, work, hint, salt, assumptions, assumptionsAsDecision
     const memo = new Map();
     let calls = 0;
     const redundant = (cell, depth) => {
-      work.used++;
+      work.used += 4;
       if (++calls > 300) return false;
       if (memo.has(cell)) return memo.get(cell);
       if (depth > 64) return false;
@@ -845,6 +851,9 @@ function search(puz, state, work, hint, salt, assumptions, assumptionsAsDecision
   for (let li = 0; li < L; li++) enqueueLine(li);
   propagateAll();
   if (conflict) return null;
+  // Level-0 closure under clues + learned nogoods: cells forced here are
+  // implied for every later slice, so local search can fix them too.
+  state.dl0Grid = grid.slice();
   if (assumptions && assumptionsAsDecisions) {
     levelStart[0] = tCell.length;
     for (let i = 0; i < N; i++) if (assumptions[i] !== UNKNOWN) targetPhase[i] = assumptions[i];
@@ -892,6 +901,7 @@ function search(puz, state, work, hint, salt, assumptions, assumptionsAsDecision
     }
   };
   const tieOf = (line, s) => (s === 0 ? line.id : ((Math.imul(line.id + 1, 2654435761) + Math.imul(s, 40503)) >>> 0) % 1000003);
+  const tieOf2 = (cell, s) => (s === 0 ? cell : ((Math.imul(cell + 1, 2654435761) + Math.imul(s, 40503)) >>> 0) % 1000003);
 
   let restartIdx = 0;
   let conflictsAtRestart = S.conflicts;
@@ -925,7 +935,7 @@ function search(puz, state, work, hint, salt, assumptions, assumptionsAsDecision
         const cb = lineUnknowns[puz.height + (b % puz.width)];
         const ka = Math.min(ra, ca) * 1024 + ra + ca;
         const kb = Math.min(rb, cb) * 1024 + rb + cb;
-        return ka - kb || S.activity[b] - S.activity[a] || a - b;
+        return ka - kb || S.activity[b] - S.activity[a] || tieOf2(a, saltNow) - tieOf2(b, saltNow);
       });
       let forcedThisPass = 0;
       let probed = 0;
@@ -1010,6 +1020,111 @@ function search(puz, state, work, hint, salt, assumptions, assumptionsAsDecision
       if (forcedThisPass <= Math.max(2, (probed / 80) | 0)) break;
     }
     return { forcedAny, forcedCount, dead: false, branchCell, branchGainF, branchGainE };
+  }
+
+  // Nested probing: when ordinary probing stalls at the frontier, take the
+  // strongest branch candidates and probe one level deeper — under each
+  // candidate value, probe the most constrained cells again. A cell that
+  // contradicts both ways under a candidate value refutes that value, and
+  // the ordinary conflict machinery learns the nogood. Returns 'dead' when
+  // the search is exhausted, 'forced' when a value was refuted or cells
+  // were forced, else 'none'.
+  function nestedProbingPhase(probeInfo) {
+    const candidates = [];
+    const seenCand = new Set();
+    if (probeInfo.branchCell >= 0 && grid[probeInfo.branchCell] === UNKNOWN) {
+      candidates.push(probeInfo.branchCell);
+      seenCand.add(probeInfo.branchCell);
+    }
+    const byGain = probedCells
+      .filter((i) => grid[i] === UNKNOWN && !seenCand.has(i))
+      .sort((a, b) => Math.min(gainF[b], gainE[b]) - Math.min(gainF[a], gainE[a]) || a - b);
+    for (const i of byGain) {
+      if (candidates.length >= 6) break;
+      candidates.push(i);
+      seenCand.add(i);
+    }
+    if (candidates.length === 0) return 'none';
+    const phaseWork0 = work.used;
+    for (const cell of candidates) {
+      if (grid[cell] !== UNKNOWN) continue;
+      for (let vi = 0; vi < 2; vi++) {
+        const v = vi === 0 ? FILLED : EMPTY;
+        const savedLevel = decisionLevel;
+        newLevel();
+        assign(cell, v, null);
+        if (!conflict) propagateAll();
+        if (conflict) {
+          if (!learnAndBackjump()) return 'dead';
+          return 'forced';
+        }
+        // Mini-probing under this candidate value.
+        refreshLineUnknowns();
+        const order = [];
+        for (let i = 0; i < N; i++) if (grid[i] === UNKNOWN) order.push(i);
+        order.sort((a, b) => {
+          const ra = lineUnknowns[(a / puz.width) | 0];
+          const ca = lineUnknowns[puz.height + (a % puz.width)];
+          const rb = lineUnknowns[(b / puz.width) | 0];
+          const cb = lineUnknowns[puz.height + (b % puz.width)];
+          return Math.min(ra, ca) - Math.min(rb, cb) || S.activity[b] - S.activity[a] || a - b;
+        });
+        let refuter = -1;
+        const miniCap = Math.min(order.length, 40);
+        for (let oi = 0; oi < miniCap && refuter < 0; oi++) {
+          const y = order[oi];
+          if (grid[y] !== UNKNOWN) continue;
+          let bothBad = true;
+          for (let wi = 0; wi < 2; wi++) {
+            const w = wi === 0 ? FILLED : EMPTY;
+            const lvl = decisionLevel;
+            newLevel();
+            assign(y, w, null);
+            if (!conflict) propagateAll();
+            const bad = !!conflict;
+            if (conflict) conflict = null;
+            cancelTo(lvl);
+            if (!bad) { bothBad = false; break; }
+          }
+          if (bothBad) refuter = y;
+          if (work.used - phaseWork0 > 24000000) break;
+        }
+        if (refuter >= 0) {
+          // Drive the refutation through the learning machinery: Y=F
+          // conflicts (learns), then Y=E conflicts (learns X's negation).
+          newLevel();
+          assign(refuter, FILLED, null);
+          if (!conflict) propagateAll();
+          if (conflict) {
+            if (!learnAndBackjump()) return 'dead';
+          }
+          if (grid[refuter] === UNKNOWN) {
+            newLevel();
+            assign(refuter, EMPTY, null);
+            if (!conflict) propagateAll();
+            if (conflict) {
+              if (!learnAndBackjump()) return 'dead';
+            }
+          }
+          if (decisionLevel < savedLevel) return 'forced';
+          cancelTo(savedLevel);
+          // The candidate value is refuted: force the other value.
+          if (grid[cell] === UNKNOWN) {
+            newLevel();
+            assign(cell, v === FILLED ? EMPTY : FILLED, null);
+            if (!conflict) propagateAll();
+            if (conflict) {
+              if (!learnAndBackjump()) return 'dead';
+            }
+          }
+          return 'forced';
+        }
+        cancelTo(savedLevel);
+        if (work.used - phaseWork0 > 24000000) return 'none';
+        if (work.used > work.cap) throw BUDGET;
+      }
+    }
+    return 'none';
   }
 
   // Choose and apply one branching decision. Returns false when the search
@@ -1235,6 +1350,11 @@ function search(puz, state, work, hint, salt, assumptions, assumptionsAsDecision
     if (unknowns === 0) continue;
     if (!conflict && lineQueue.length === 0 && unknowns < state.best.unknowns) { state.best.grid = grid.slice(); state.best.unknowns = unknowns; }
     if (probeInfo.forcedAny) continue;
+    if (unknowns > 600) {
+      const nested = nestedProbingPhase(probeInfo);
+      if (nested === 'dead') return null;
+      if (nested === 'forced') continue;
+    }
     if (!branchDecision(saltNow, probeInfo)) return null;
     // Glucose-style restart: when recent nogoods span many more decision
     // levels than average, the search is wandering — restart and let the
@@ -1773,12 +1893,13 @@ function agreementGrid(state) {
   const N = state.grid.length;
   const agree = new Int8Array(N);
   let count = 0;
+  const need = Math.ceil(grids.length * 0.75);
   for (let i = 0; i < N; i++) {
     if (state.grid[i] !== UNKNOWN) continue;
-    const v = grids[0][i];
-    let same = true;
-    for (let g = 1; g < grids.length; g++) if (grids[g][i] !== v) { same = false; break; }
-    if (same) { agree[i] = v; count++; }
+    let f = 0;
+    for (const g of grids) if (g[i] === FILLED) f++;
+    if (f >= need) { agree[i] = FILLED; count++; }
+    else if (grids.length - f >= need) { agree[i] = EMPTY; count++; }
   }
   return count > 0 ? { agree, count } : null;
 }
@@ -1794,12 +1915,15 @@ function hintGrid(state) {
   const grids = fresh.slice(0, 8).map((p) => p.grid);
   const N = state.grid.length;
   const hint = new Int8Array(N);
+  const disagree = new Uint8Array(N);
   const fallback = state.mcBest.grid ?? grids[0];
   for (let i = 0; i < N; i++) {
     let f = 0;
     for (const g of grids) if (g[i] === FILLED) f++;
     hint[i] = f * 2 > grids.length ? FILLED : f * 2 < grids.length ? EMPTY : fallback[i];
+    if (f > 0 && f < grids.length) disagree[i] = 1;
   }
+  state.disagree = disagree;
   return hint;
 }
 
@@ -1817,7 +1941,7 @@ function runSlices(puz, state, cap, slices) {
       if (work.used >= mcCap) continue;
       work.cap = mcCap;
       const before = work.used;
-      const opts = s.mode === 'pool' ? { maxSteps: 2500, maxSince: 800, freshOnly: true } : {};
+      const opts = s.mode === 'pool' ? { maxSteps: 1200, maxSince: 400, freshOnly: true } : {};
       const res = minConflicts(puz, state.grid, state.fixed, work, state.seedBase + s.salt * 7919, state.mcBest, opts);
       state.mcUsed += work.used - before;
       if (res) { state.solvedGrid = res; return work.used; }
@@ -1834,9 +1958,27 @@ function runSlices(puz, state, cap, slices) {
       }
       const hint = hintGrid(state);
       try {
-        const res = search(puz, state, work, hint, s.salt, assumptions, s.kind === 'best');
+        const res = search(puz, state, work, hint, s.salt, assumptions, s.kind === 'best' || s.kind === 'assume');
+        if (state.dl0Grid) {
+          for (let i = 0; i < state.grid.length; i++) {
+            if (state.dl0Grid[i] !== UNKNOWN && state.grid[i] === UNKNOWN) {
+              state.grid[i] = state.dl0Grid[i];
+              state.fixed[i] = 1;
+            }
+          }
+          state.dl0Grid = null;
+        }
         if (res) { state.solvedGrid = res; return work.used; }
       } catch (e) {
+        if (state.dl0Grid) {
+          for (let i = 0; i < state.grid.length; i++) {
+            if (state.dl0Grid[i] !== UNKNOWN && state.grid[i] === UNKNOWN) {
+              state.grid[i] = state.dl0Grid[i];
+              state.fixed[i] = 1;
+            }
+          }
+          state.dl0Grid = null;
+        }
         if (e !== BUDGET) throw e;
       }
     }
@@ -1895,9 +2037,10 @@ function main() {
   // Pass 1: every puzzle gets a modest area-scaled cap. Easy puzzles finish
   // here for almost nothing; hard ones keep their state for later passes.
   const PASS1 = [
-    { kind: 'mc', mode: 'pool', frac: 0.25, salt: 0 },
-    { kind: 'assume', frac: 0.35, salt: 0 },
-    { kind: 'dfs', frac: 0.4, salt: 0 },
+    { kind: 'mc', mode: 'pool', frac: 0.2, salt: 0 },
+    { kind: 'assume', frac: 0.3, salt: 0 },
+    { kind: 'mc', mode: 'pool', frac: 0.1, salt: 1 },
+    { kind: 'dfs', frac: 0.4, salt: 1 },
   ];
   for (const job of order) {
     if (!job.state || job.state.solvedGrid) continue;
@@ -1932,10 +2075,10 @@ function main() {
     const weights = unsolved.map((_, i) => Math.pow(0.55, i));
     const wSum = weights.reduce((x, y) => x + y, 0);
     const slices = [
-      { kind: 'assume', frac: 0.3, salt: pass },
+      { kind: 'assume', frac: 0.25, salt: pass },
+      { kind: 'mc', mode: 'pool', frac: 0.1, salt: pass },
       { kind: 'best', frac: 0.25, salt: pass },
       { kind: 'dfs', frac: 0.3, salt: pass },
-      { kind: 'mc', frac: 0.05, salt: pass },
       { kind: 'dfs', frac: 0.1, salt: pass + 10 },
     ];
     for (let i = 0; i < unsolved.length; i++) {
