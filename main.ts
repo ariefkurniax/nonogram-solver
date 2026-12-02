@@ -31,12 +31,12 @@ const EMPTY = 2;
 // under the 60 s wall even if every puzzle burns its full cap on a slower
 // grader. Pass 1 gives each puzzle an area-scaled cap; pass 2 shares what
 // the solved puzzles left behind among the unsolved ones.
-const GLOBAL_WORK_CAP = 1200000000;
+const GLOBAL_WORK_CAP = 1650000000;
 const PASS1_PER_AREA = 70000;
 const PASS1_MAX = 170000000;
 // Cumulative local-search cap per puzzle: past this, extra flips barely
 // improve the hint grid, so the budget belongs to exact search.
-const MC_WORK_CAP = 90000000;
+const MC_WORK_CAP = 30000000;
 // The Luby sequence (1, 1, 2, 1, 1, 2, 4, ...) scales restart allowances
 // in exact search, mixing short and long restarts.
 function luby(i) {
@@ -117,6 +117,7 @@ function buildLine(cells, clue) {
   const n = cells.length;
   return {
     cells,
+    clue,
     onF,
     onE,
     accept,
@@ -127,14 +128,18 @@ function buildLine(cells, clue) {
     activeLen: new Int32Array(n + 1),
     fbActive: new Int32Array((n + 1) * total),
     fbActiveLen: new Int32Array(n + 1),
-    costF: new Int32Array((n + 1) * total),
-    costB: new Int32Array((n + 1) * total),
+    costF: new Int32Array((n + 1) * total).fill(INF),
+    costB: new Int32Array((n + 1) * total).fill(INF),
     mcBuf: new Int32Array((n + 1) * total),
+    repBuf: new Int32Array((n + 1) * total),
     Fcost: new Int32Array(n),
     Ecost: new Int32Array(n),
     cost: 0,
     id: 0,
     isRow: true,
+    fbState: new Int8Array(n),
+    fbValid: false,
+    fbOk: false,
   };
 }
 
@@ -166,22 +171,44 @@ function buildLines(puz) {
 function computeFB(line, grid, work) {
   const { cells, onF, onE, accept, nStates, F, B, fbActive, fbActiveLen } = line;
   const n = cells.length;
-  // Clear only the entries the previous call set (the active lists track
-  // them exactly); filling both tables would cost more than the DP itself.
-  for (let i = 0; i <= n; i++) {
-    const base = i * nStates;
-    for (let a = 0; a < fbActiveLen[i]; a++) {
-      const s = fbActive[base + a];
-      F[base + s] = 0;
-      B[base + s] = 0;
+  // Incremental recompute: lines are usually re-solved after a single
+  // crossing assignment, so the forward table before the first changed
+  // cell and the backward rows after they stabilize are still valid.
+  // fbState snapshots the grid at the last successful call.
+  let fd = 0;
+  if (line.fbValid) {
+    fd = n;
+    for (let i = 0; i < n; i++) {
+      if (grid[cells[i]] !== line.fbState[i]) { fd = i; break; }
+    }
+    if (fd === n) { work.used += n; return line.fbOk; }
+  }
+  let visits = 0;
+  if (fd === 0) {
+    // Clear only the entries the previous call set (the active lists track
+    // them exactly); filling both tables would cost more than the DP itself.
+    for (let i = 0; i <= n; i++) {
+      const base = i * nStates;
+      for (let a = 0; a < fbActiveLen[i]; a++) {
+        const s = fbActive[base + a];
+        F[base + s] = 0;
+        B[base + s] = 0;
+      }
+    }
+    fbActiveLen.fill(0);
+    F[0] = 1;
+    fbActive[0] = 0;
+    fbActiveLen[0] = 1;
+  } else {
+    // Clear forward entries past the first change; backward entries are
+    // overwritten below for every state that stays reachable.
+    for (let i = fd + 1; i <= n; i++) {
+      const base = i * nStates;
+      for (let a = 0; a < fbActiveLen[i]; a++) F[base + fbActive[base + a]] = 0;
+      fbActiveLen[i] = 0;
     }
   }
-  fbActiveLen.fill(0);
-  F[0] = 1;
-  fbActive[0] = 0;
-  fbActiveLen[0] = 1;
-  let visits = 0;
-  for (let i = 0; i < n; i++) {
+  for (let i = fd; i < n; i++) {
     const c = grid[cells[i]];
     const fj = (i + 1) * nStates;
     const ai = i * nStates;
@@ -200,29 +227,38 @@ function computeFB(line, grid, work) {
       }
     }
     fbActiveLen[i + 1] = nextLen;
-    if (nextLen === 0) { work.used += visits + n; return false; }
+    if (nextLen === 0) { line.fbValid = false; work.used += visits + n; return false; }
   }
   const bn = n * nStates;
   let ok = false;
   for (let a = 0; a < fbActiveLen[n]; a++) {
     const s = fbActive[bn + a];
-    if (accept[s]) { B[bn + s] = 1; ok = true; }
+    B[bn + s] = accept[s] ? 1 : 0;
+    if (accept[s]) ok = true;
   }
-  if (!ok) { work.used += visits + n; return false; }
+  if (!ok) { line.fbValid = false; work.used += visits + n; return false; }
   for (let i = n - 1; i >= 0; i--) {
     const c = grid[cells[i]];
     const bi = i * nStates;
     const bj = (i + 1) * nStates;
     const ai = i * nStates;
+    let rowChanged = i >= fd;
     for (let a = 0; a < fbActiveLen[i]; a++) {
       const s = fbActive[ai + a];
       visits++;
       let v = 0;
-      if (c !== EMPTY) { const t = onF[s]; if (t >= 0 && B[bj + t]) v = 1; }
-      if (!v && c !== FILLED) { const t = onE[s]; if (t >= 0 && B[bj + t]) v = 1; }
+      if (c !== EMPTY) { const t = onF[s]; if (t >= 0 && F[bj + t] && B[bj + t]) v = 1; }
+      if (!v && c !== FILLED) { const t = onE[s]; if (t >= 0 && F[bj + t] && B[bj + t]) v = 1; }
+      if (B[bi + s] !== v) rowChanged = true;
       B[bi + s] = v;
     }
+    // Rows before the first change whose values stabilized cannot affect
+    // earlier rows (they read only this row's values).
+    if (!rowChanged) break;
   }
+  for (let i = 0; i < n; i++) line.fbState[i] = grid[cells[i]];
+  line.fbValid = true;
+  line.fbOk = true;
   work.used += visits + n;
   return true;
 }
@@ -232,7 +268,7 @@ function computeFB(line, grid, work) {
 // grid indices are pushed onto `changed`), or -1 on contradiction.
 function solveLine(line, grid, changed, work) {
   if (!computeFB(line, grid, work)) return -1;
-  const { cells, onF, onE, nStates, B, fbActive, fbActiveLen } = line;
+  const { cells, onF, onE, nStates, F, B, fbActive, fbActiveLen } = line;
   const n = cells.length;
   let assigned = 0;
   for (let i = 0; i < n; i++) {
@@ -245,9 +281,9 @@ function solveLine(line, grid, changed, work) {
     for (let a = 0; a < fbActiveLen[i]; a++) {
       const s = fbActive[ai + a];
       const tf = onF[s];
-      if (tf >= 0 && B[bj + tf]) canF = true;
+      if (tf >= 0 && F[bj + tf] && B[bj + tf]) canF = true;
       const te = onE[s];
-      if (te >= 0 && B[bj + te]) canE = true;
+      if (te >= 0 && F[bj + te] && B[bj + te]) canE = true;
       if (canF && canE) break;
     }
     if (canF && !canE) { grid[idx] = FILLED; changed.push(idx); assigned++; }
@@ -288,7 +324,7 @@ function countCompletions(line, grid, cap, work) {
 // most `cap` of them. Caller checks countCompletions first.
 function enumerateCompletions(line, grid, cap, work) {
   if (!computeFB(line, grid, work)) return [];
-  const { cells, onF, onE, nStates, B } = line;
+  const { cells, onF, onE, nStates, F, B } = line;
   const n = cells.length;
   const out = [];
   const chosen = new Int8Array(n);
@@ -304,10 +340,9 @@ function enumerateCompletions(line, grid, cap, work) {
     const bj = (i + 1) * nStates;
     const tryVal = (v) => {
       const next = [];
-      const seen = new Set();
       for (const s of states) {
         const t = v === FILLED ? onF[s] : onE[s];
-        if (t >= 0 && B[bj + t] && !seen.has(t)) { seen.add(t); next.push(t); }
+        if (t >= 0 && F[bj + t] && B[bj + t] && !next.includes(t)) next.push(t);
       }
       if (next.length === 0) return;
       chosen[i] = v;
@@ -440,6 +475,205 @@ function propagate(puz, grid, seedLines, work, assignedOut) {
 
 
 // ---------------------------------------------------------------------------
+// Belief propagation over the line factor graph. Each line is a factor,
+// each cell a variable; messages are log-odds. A line's message to a cell
+// comes from the weighted counting DP over its completions (cells weighted
+// by the odds arriving from the crossing lines), divided by the cell's own
+// incoming odds so messages stay extrinsic. Iterated to near-convergence,
+// the beliefs (row message + column message) locate the solution basin of
+// the density-0.5 puzzles far better than local search does: confident
+// cells are right ~99% of the time, which makes decimation (fix the
+// confident cells, propagate, repeat) and BP-guided branching strong.
+// All decisions use beliefs quantized to a 0.25 grid, so floating-point
+// noise far below that grid cannot change any choice.
+// ---------------------------------------------------------------------------
+
+const BP_DAMPING = 0.9;
+const BP_MAX_ITERS = 14;
+const bpQuant = (v) => Math.round(v * 4) / 4;
+
+// Weighted counting DP for one line: writes extrinsic log-odds messages
+// for its unknown cells into outLog. odds[i] is the incoming odds for
+// cell i from the crossing side. Returns false on contradiction.
+function bpLineMessages(line, grid, odds, outLog, scratch, work) {
+  const { cells, onF, onE, accept, nStates } = line;
+  const n = cells.length;
+  const F = scratch.F;
+  const B = scratch.B;
+  F.fill(0);
+  B.fill(0);
+  F[0] = 1;
+  for (let i = 0; i < n; i++) {
+    const idx = cells[i];
+    const c = grid[idx];
+    const a = odds[idx];
+    const fi = i * nStates;
+    const fj = (i + 1) * nStates;
+    let sum = 0;
+    for (let s = 0; s < nStates; s++) {
+      const v = F[fi + s];
+      if (v === 0) continue;
+      if (c !== EMPTY) { const t = onF[s]; if (t >= 0) F[fj + t] += v * a; }
+      if (c !== FILLED) { const t = onE[s]; if (t >= 0) F[fj + t] += v; }
+    }
+    for (let s = 0; s < nStates; s++) sum += F[fj + s];
+    if (sum === 0) return false;
+    for (let s = 0; s < nStates; s++) F[fj + s] /= sum;
+  }
+  for (let s = 0; s < nStates; s++) if (accept[s]) B[n * nStates + s] = 1;
+  for (let i = n - 1; i >= 0; i--) {
+    const idx = cells[i];
+    const c = grid[idx];
+    const a = odds[idx];
+    const bi = i * nStates;
+    const bj = (i + 1) * nStates;
+    let sum = 0;
+    for (let s = 0; s < nStates; s++) {
+      let v = 0;
+      if (c !== EMPTY) { const t = onF[s]; if (t >= 0) v += a * B[bj + t]; }
+      if (c !== FILLED) { const t = onE[s]; if (t >= 0) v += B[bj + t]; }
+      B[bi + s] = v;
+      sum += v;
+    }
+    if (sum === 0) return false;
+    for (let s = 0; s < nStates; s++) B[bi + s] /= sum;
+  }
+  for (let i = 0; i < n; i++) {
+    const idx = cells[i];
+    if (grid[idx] !== UNKNOWN) continue;
+    const a = odds[idx];
+    const fi = i * nStates;
+    const bj = (i + 1) * nStates;
+    let wF = 0;
+    let wE = 0;
+    for (let s = 0; s < nStates; s++) {
+      const v = F[fi + s];
+      if (v === 0) continue;
+      const tf = onF[s];
+      if (tf >= 0) wF += v * a * B[bj + tf];
+      const te = onE[s];
+      if (te >= 0) wE += v * B[bj + te];
+    }
+    const msgOdds = wE > 0 && a > 0 ? (wF / wE) / a : 1;
+    outLog[idx] = Math.log(Math.min(1e9, Math.max(1e-9, msgOdds)));
+  }
+  work.used += n * nStates * 3;
+  return true;
+}
+
+// Run BP on `grid` until beliefs settle (or the iteration cap hits),
+// warm-starting from the messages stored in state.bp. Fills state.bp with
+// quantized beliefs and majority values. Returns false on contradiction.
+function runBP(puz, state, grid, work, maxIters = BP_MAX_ITERS) {
+  const N = puz.width * puz.height;
+  if (!state.bp) {
+    let maxStates = 0;
+    let maxN = 0;
+    for (const line of puz.lines) {
+      if (line.nStates > maxStates) maxStates = line.nStates;
+      if (line.cells.length > maxN) maxN = line.cells.length;
+    }
+    state.bp = {
+      rowMsg: new Float64Array(N),
+      colMsg: new Float64Array(N),
+      belief: new Float64Array(N),
+      val: new Int8Array(N),
+      odds: new Float64Array(N),
+      tmp: new Float64Array(N),
+      scratch: { F: new Float64Array((maxN + 1) * maxStates), B: new Float64Array((maxN + 1) * maxStates) },
+      runs: 0,
+    };
+  }
+  const bp = state.bp;
+  const { rowMsg, colMsg, odds, tmp, scratch } = bp;
+  for (let iter = 0; iter < maxIters; iter++) {
+    let maxDelta = 0;
+    for (let i = 0; i < N; i++) odds[i] = Math.exp(Math.max(-20, Math.min(20, colMsg[i])));
+    for (const line of puz.lines) {
+      if (!line.isRow) continue;
+      if (!bpLineMessages(line, grid, odds, tmp, scratch, work)) return false;
+    }
+    for (let i = 0; i < N; i++) {
+      if (grid[i] !== UNKNOWN) continue;
+      const nv = (1 - BP_DAMPING) * rowMsg[i] + BP_DAMPING * tmp[i];
+      const d = Math.abs(nv - rowMsg[i]);
+      if (d > maxDelta) maxDelta = d;
+      rowMsg[i] = nv;
+    }
+    for (let i = 0; i < N; i++) odds[i] = Math.exp(Math.max(-20, Math.min(20, rowMsg[i])));
+    for (const line of puz.lines) {
+      if (line.isRow) continue;
+      if (!bpLineMessages(line, grid, odds, tmp, scratch, work)) return false;
+    }
+    for (let i = 0; i < N; i++) {
+      if (grid[i] !== UNKNOWN) continue;
+      const nv = (1 - BP_DAMPING) * colMsg[i] + BP_DAMPING * tmp[i];
+      const d = Math.abs(nv - colMsg[i]);
+      if (d > maxDelta) maxDelta = d;
+      colMsg[i] = nv;
+    }
+    if (work.used > work.cap) throw BUDGET;
+    if (maxDelta < 0.02 && iter >= 3) break;
+  }
+  for (let i = 0; i < N; i++) {
+    bp.belief[i] = bpQuant(rowMsg[i] + colMsg[i]);
+    bp.val[i] = bp.belief[i] > 0 ? FILLED : EMPTY;
+  }
+  bp.runs++;
+  return true;
+}
+
+// BP decimation: fix confident cells in batches (most confident first),
+// propagating after each batch. A batch that contradicts is rolled back
+// and its cells marked suspect — CDCL branches on those instead of
+// trusting them. Starts from the most-determined consistent partial
+// available, so slices deepen cumulatively. Returns the decimated grid
+// (a consistent partial), or null when BP itself contradicts.
+function bpDecimate(puz, state, threshold, work, fromBest = false) {
+  const N = puz.width * puz.height;
+  // Two starts, alternated across slices: the clean proven base (safe —
+  // assumptions carry only BP-chosen cells) and the deepest consistent
+  // partial (deeper, but its search-chosen cells can be wrong and the
+  // cleanup search must refute them). Each wins on different instances.
+  let grid = (fromBest && state.best.unknowns < state.unknowns ? state.best.grid : state.grid).slice();
+  const all = puz.lines.map((_, i) => i);
+  const suspect = new Uint8Array(N);
+  const countUnk = () => { let u = 0; for (let i = 0; i < N; i++) if (grid[i] === UNKNOWN) u++; return u; };
+  for (let round = 0; round < 10; round++) {
+    // Later rounds warm-start from the previous messages, so a few
+    // iterations re-converge beliefs on the deepened grid.
+    if (!runBP(puz, state, grid, work, round === 0 ? BP_MAX_ITERS : 6)) return null;
+    const cand = [];
+    for (let i = 0; i < N; i++) {
+      if (grid[i] === UNKNOWN && !suspect[i] && Math.abs(state.bp.belief[i]) >= threshold) cand.push(i);
+    }
+    if (cand.length === 0) break;
+    cand.sort((a, b) => Math.abs(state.bp.belief[b]) - Math.abs(state.bp.belief[a]) || a - b);
+    let fixedThisRound = 0;
+    const BATCH = 250;
+    for (let s = 0; s < cand.length; s += BATCH) {
+      const batch = cand.slice(s, s + BATCH);
+      const snapshot = grid.slice();
+      for (const i of batch) grid[i] = state.bp.val[i];
+      const r = propagate(puz, grid, all, work, null);
+      if (r < 0) {
+        grid = snapshot;
+        for (const i of batch) suspect[i] = 1;
+        continue;
+      }
+      fixedThisRound += batch.length;
+      const unk = countUnk();
+      if (unk < state.best.unknowns) { state.best.grid = grid.slice(); state.best.unknowns = unk; }
+      if (unk === 0) return grid;
+      if (work.used > work.cap) throw BUDGET;
+    }
+    if (fixedThisRound === 0) break;
+    if (work.used > work.cap) throw BUDGET;
+  }
+  return grid;
+}
+
+// ---------------------------------------------------------------------------
 // Exact search with nogood learning (CDCL-style), over the same exact line
 // DP used for propagation. Assignments live on a trail with decision
 // levels; every implication records its reason (the line-mates that forced
@@ -457,10 +691,50 @@ function propagate(puz, grid, seedLines, work, assignedOut) {
 // the grid: pushes [cellIndex, value] pairs into `out`. Returns false on
 // contradiction. (solveLine above writes the grid directly; the trail
 // search needs assignments it can record and undo.)
+// Direct run check for a line with at most one unknown cell (optionally
+// overridden): far cheaper than the DP, and late in the search most
+// line solves are of this form.
+function lineRunsOk(line, grid, overridePos, overrideVal) {
+  const { cells, clue } = line;
+  let bi = 0;
+  let run = 0;
+  for (let i = 0; i < cells.length; i++) {
+    const v = i === overridePos ? overrideVal : grid[cells[i]];
+    if (v === FILLED) {
+      run++;
+      if (bi >= clue.length || run > clue[bi]) return false;
+    } else if (run > 0) {
+      if (run !== clue[bi]) return false;
+      bi++;
+      run = 0;
+    }
+  }
+  if (run > 0) {
+    if (bi >= clue.length || run !== clue[bi]) return false;
+    bi++;
+  }
+  return bi === clue.length;
+}
+
 function solveLineAssignments(line, grid, out, work) {
-  if (!computeFB(line, grid, work)) return false;
-  const { cells, onF, onE, nStates, B, fbActive, fbActiveLen } = line;
+  const { cells, onF, onE, nStates, F, B, fbActive, fbActiveLen } = line;
   const n = cells.length;
+  let unkCount = 0;
+  let unkPos = -1;
+  for (let i = 0; i < n; i++) {
+    if (grid[cells[i]] === UNKNOWN) { unkCount++; unkPos = i; if (unkCount > 1) break; }
+  }
+  if (unkCount <= 1) {
+    work.used += n * 3;
+    if (unkCount === 0) return lineRunsOk(line, grid, -1, 0);
+    const canF = lineRunsOk(line, grid, unkPos, FILLED);
+    const canE = lineRunsOk(line, grid, unkPos, EMPTY);
+    if (canF && !canE) out.push(cells[unkPos], FILLED);
+    else if (canE && !canF) out.push(cells[unkPos], EMPTY);
+    else if (!canF && !canE) return false;
+    return true;
+  }
+  if (!computeFB(line, grid, work)) return false;
   for (let i = 0; i < n; i++) {
     const idx = cells[i];
     if (grid[idx] !== UNKNOWN) continue;
@@ -471,9 +745,9 @@ function solveLineAssignments(line, grid, out, work) {
     for (let a = 0; a < fbActiveLen[i]; a++) {
       const s = fbActive[ai + a];
       const tf = onF[s];
-      if (tf >= 0 && B[bj + tf]) canF = true;
+      if (tf >= 0 && F[bj + tf] && B[bj + tf]) canF = true;
       const te = onE[s];
-      if (te >= 0 && B[bj + te]) canE = true;
+      if (te >= 0 && F[bj + te] && B[bj + te]) canE = true;
       if (canF && canE) break;
     }
     if (canF && !canE) out.push(idx, FILLED);
@@ -490,6 +764,22 @@ const litId = (cell, val) => cell * 2 + (val === FILLED ? 1 : 0);
 // Int8Array of extra level-0 decision values (UNKNOWN elsewhere) or null.
 // Nogoods and cell activity live in state.search and persist across calls.
 function search(puz, state, work, hint, salt, assumptions, assumptionsAsDecisions = false) {
+  try {
+    const r = searchImpl(puz, state, work, hint, salt, assumptions, assumptionsAsDecisions);
+    if (state._commitProven) state._commitProven();
+    return r;
+  } catch (e) {
+    if (state._commitProven) { try { state._commitProven(); } catch { /* bookkeeping only */ } }
+    throw e;
+  }
+}
+
+// Shared empty reason for cells loaded from the proven base grid: they
+// are consequences of the clues alone, so conflict analysis resolves
+// straight through them.
+const EMPTY_REASON = [];
+
+function searchImpl(puz, state, work, hint, salt, assumptions, assumptionsAsDecisions = false) {
   const N = puz.width * puz.height;
   const L = puz.lines.length;
   const S = state.search;
@@ -510,6 +800,7 @@ function search(puz, state, work, hint, salt, assumptions, assumptionsAsDecision
   // Probe stamps persist across probing phases within one search: a cell
   // probed clean stays skipped until one of its lines changes.
   const cellStamp = new Int32Array(N).fill(-1);
+  const kaArr = new Float64Array(N); // probing sort keys, rebuilt per pass
   const gainF = new Float64Array(N);
   const gainE = new Float64Array(N);
   const probedCells = [];
@@ -525,13 +816,103 @@ function search(puz, state, work, hint, salt, assumptions, assumptionsAsDecision
   const tCell = [];
   const tVal = [];
   const tReason = []; // per trail entry: array of reason lits, or null for a decision
+  // Cells proven by probing intersections at a clean level 0 (both probe
+  // values imply them from clue consequences alone): committed to the
+  // base grid when the slice ends, like other level-0 proven facts.
+  const probeProven = [];
+  const level0Clean = !(assumptions && !assumptionsAsDecisions);
+  let provenCommitted = false;
+  const commitProven = () => {
+    if (provenCommitted) return;
+    provenCommitted = true;
+    state._commitProven = null;
+    try {
+      const additions = [];
+      for (let i = 0; i < tCell.length; i++) {
+        const cell = tCell[i];
+        if (levelOf[cell] === 0 && tReason[i] !== null && tReason[i].length > 0 && !tainted[cell] && state.grid[cell] === UNKNOWN) {
+          additions.push(cell, tVal[i]);
+        }
+      }
+      for (let i = 0; i < probeProven.length; i += 2) {
+        if (state.grid[probeProven[i]] === UNKNOWN) additions.push(probeProven[i], probeProven[i + 1]);
+      }
+      if (additions.length === 0) return;
+      const snapshot = state.grid.slice();
+      for (let i = 0; i < additions.length; i += 2) state.grid[additions[i]] = additions[i + 1];
+      const mini = { used: 0, cap: 8000000 };
+      const r = propagate(puz, state.grid, puz.lines.map((_, i) => i), mini, null);
+      work.used += mini.used;
+      if (r < 0) { state.grid.set(snapshot); return; } // insurance; proven facts cannot contradict
+      let unk = 0;
+      for (let i = 0; i < N; i++) {
+        if (state.grid[i] === UNKNOWN) unk++;
+        else state.fixed[i] = 1;
+      }
+      state.unknowns = unk;
+      state.dl0Grid = state.grid.slice();
+      if (unk < state.best.unknowns) { state.best.grid = state.grid.slice(); state.best.unknowns = unk; }
+      if (unk === 0) state.solvedGrid = state.grid.slice();
+    } catch { /* bookkeeping must never break the search */ }
+  };
+  state._commitProven = commitProven;
   const levelStart = [0];
   let decisionLevel = 0;
   let unknowns = N;
   const lineQueue = [];
+  let lineQueueHead = 0;
   const inLineQ = new Uint8Array(L);
   const lineDirty = new Uint8Array(L);
   const enqueueLine = (li) => { lineDirty[li] = 1; if (!inLineQ[li]) { inLineQ[li] = 1; lineQueue.push(li); } };
+  // Incremental per-line state hash for the solve cache: assign/cancel
+  // xor a position+value mix in/out, so the cache key costs O(1) per
+  // assignment instead of O(line length) per solve. Snapshot comparison
+  // on cache hits keeps collisions harmless.
+  const lineHash = new Int32Array(L);
+  const lineHash2 = new Int32Array(L);
+  // Non-separable mixes with an avalanche finalizer: a plain
+  // P(pos)^Q(val) mix lets value swaps between two cells cancel out,
+  // which would make distinct line states collide in both hashes.
+  const mixHash = (pos, val) => {
+    let h = Math.imul(pos + 1, 2654435761) ^ Math.imul(val + 7, 40503);
+    h = Math.imul(h ^ (h >>> 13), 2246822519);
+    return (h ^ (h >>> 15)) | 0;
+  };
+  const mixHash2 = (pos, val) => {
+    let h = Math.imul(pos + 3, 3266489917) ^ Math.imul(val + 11, 668265263);
+    h = Math.imul(h ^ (h >>> 11), 2654435761);
+    return (h ^ (h >>> 14)) | 0;
+  };
+  // Precomputed per-cell hash contributions: assign/cancel then cost a
+  // few xors instead of four avalanche mixes.
+  const mixRow = [null, new Int32Array(N), new Int32Array(N)];
+  const mixCol = [null, new Int32Array(N), new Int32Array(N)];
+  const mixRow2 = [null, new Int32Array(N), new Int32Array(N)];
+  const mixCol2 = [null, new Int32Array(N), new Int32Array(N)];
+  for (let cell = 0; cell < N; cell++) {
+    const r = (cell / puz.width) | 0;
+    const c = cell % puz.width;
+    mixRow[FILLED][cell] = mixHash(c, FILLED);
+    mixRow[EMPTY][cell] = mixHash(c, EMPTY);
+    mixCol[FILLED][cell] = mixHash(r, FILLED);
+    mixCol[EMPTY][cell] = mixHash(r, EMPTY);
+    mixRow2[FILLED][cell] = mixHash2(c, FILLED);
+    mixRow2[EMPTY][cell] = mixHash2(c, EMPTY);
+    mixCol2[FILLED][cell] = mixHash2(r, FILLED);
+    mixCol2[EMPTY][cell] = mixHash2(r, EMPTY);
+  }
+  // Generation-stamped scratch for LBD counting and nogood minimization
+  // (avoids Set/Map allocation in the conflict hot path).
+  const lbdStamp = new Int32Array(N + 2);
+  let lbdGen = 0;
+  const minInStamp = new Int32Array(N);
+  const minMemoStamp = new Int32Array(N);
+  const minMemoVal = new Int8Array(N);
+  let minGen = 0;
+  // Cached branching focus component (see branchDecision).
+  const focusMark = new Int32Array(N);
+  let focusGen = 0;
+  let focusCells = [];
   // Watched-literal lists over nogoods, rebuilt from the persistent store.
   const watches = new Array(2 * N);
   for (let i = 0; i < 2 * N; i++) watches[i] = [];
@@ -545,6 +926,12 @@ function search(puz, state, work, hint, salt, assumptions, assumptionsAsDecision
   const litFalse = (lit) => grid[lit >> 1] !== UNKNOWN && !litTrue(lit);
 
   function assign(cell, val, reason, isAssumption = false) {
+    if (grid[cell] !== UNKNOWN) {
+      // Re-assigning an assigned cell would corrupt the trail and the
+      // unknowns counter; same value is a no-op, opposite is a conflict.
+      if (grid[cell] !== val && !conflict) conflict = { seed: [litId(cell, grid[cell])] };
+      return;
+    }
     grid[cell] = val;
     levelOf[cell] = decisionLevel;
     trailPos[cell] = tCell.length;
@@ -558,22 +945,28 @@ function search(puz, state, work, hint, salt, assumptions, assumptionsAsDecision
     ver++;
     lineVer[(cell / puz.width) | 0] = ver;
     lineVer[puz.height + (cell % puz.width)] = ver;
+    lineHash[(cell / puz.width) | 0] ^= mixRow[val][cell];
+    lineHash[puz.height + (cell % puz.width)] ^= mixCol[val][cell];
+    lineHash2[(cell / puz.width) | 0] ^= mixRow2[val][cell];
+    lineHash2[puz.height + (cell % puz.width)] ^= mixCol2[val][cell];
     enqueueLine((cell / puz.width) | 0);
     enqueueLine(puz.height + (cell % puz.width));
     // Nogood watches on the literal that just became true.
     const lit = litId(cell, val);
     const ws = watches[lit];
+    let wcost = ws.length;
     for (let wi = 0; wi < ws.length; wi++) {
       const id = ws[wi];
       const ng = S.nogoods[id];
       const lits = ng.lits;
-      if (lits.length === 1) { conflict = { seed: lits.slice() }; return; }
+      if (lits.length === 1) { conflict = { seed: lits.slice() }; work.used += wcost; return; }
       // Make lits[1] the other watched literal.
       if (lits[0] === lit) { lits[0] = lits[1]; lits[1] = lit; }
       const other = lits[0];
       if (litFalse(other)) continue; // nogood satisfied
       let moved = false;
       for (let k = 2; k < lits.length; k++) {
+        wcost++;
         if (!litTrue(lits[k])) {
           lits[1] = lits[k];
           lits[k] = lit;
@@ -586,47 +979,39 @@ function search(puz, state, work, hint, salt, assumptions, assumptionsAsDecision
         }
       }
       if (moved) continue;
-      if (litTrue(other)) { conflict = { seed: lits.slice() }; return; }
+      if (litTrue(other)) { conflict = { seed: lits.slice() }; work.used += wcost; return; }
       // Unit: force `other` false.
       const oc = other >> 1;
       const reason = [];
       for (const q of lits) if (q !== other) reason.push(q);
+      wcost += lits.length;
       assign(oc, (other & 1) ? EMPTY : FILLED, reason);
-      if (conflict) return;
+      if (conflict) { work.used += wcost; return; }
     }
+    work.used += wcost;
   }
 
   function propagateAll() {
-    while (lineQueue.length > 0) {
-      const li = lineQueue.shift();
+    while (lineQueueHead < lineQueue.length) {
+      const li = lineQueue[lineQueueHead++];
       inLineQ[li] = 0;
       lineDirty[li] = 0;
       const line = puz.lines[li];
       const cache = lineCache[li];
-      let hash = 2166136261;
-      for (let i = 0; i < line.cells.length; i++) {
-        hash ^= grid[line.cells[i]] + 1;
-        hash = Math.imul(hash, 16777619);
-      }
-      work.used += line.cells.length * 3;
+      const hash = lineHash[li];
+      work.used += 8;
       let forced = null;
       let contra = false;
       const hit = cache.get(hash);
-      if (hit) {
-        let same = true;
-        for (let i = 0; i < line.cells.length; i++) {
-          if (hit.state[i] !== grid[line.cells[i]]) { same = false; break; }
-        }
-        if (same) { forced = hit.forced; contra = hit.contra; }
-      }
+      // Two independent incremental hashes make a false hit negligible;
+      // the second hash replaces an O(line length) snapshot comparison.
+      if (hit && hit.h2 === lineHash2[li]) { forced = hit.forced; contra = hit.contra; }
       if (forced === null) {
         forced = [];
         const ok = solveLineAssignments(line, grid, forced, work);
         contra = !ok;
-        const state = new Int8Array(line.cells.length);
-        for (let i = 0; i < line.cells.length; i++) state[i] = grid[line.cells[i]];
-        if (cache.size >= 16) cache.clear();
-        cache.set(hash, { state, forced, contra });
+        if (cache.size >= 64) cache.delete(cache.keys().next().value);
+        cache.set(hash, { h2: lineHash2[li], forced, contra });
       }
       if (contra) {
         const seed = [];
@@ -656,6 +1041,8 @@ function search(puz, state, work, hint, salt, assumptions, assumptionsAsDecision
       }
       if (work.used > work.cap) throw BUDGET;
     }
+    lineQueue.length = 0;
+    lineQueueHead = 0;
   }
 
   function cancelTo(level) {
@@ -675,10 +1062,16 @@ function search(puz, state, work, hint, salt, assumptions, assumptionsAsDecision
       ver++;
       lineVer[(cell / puz.width) | 0] = ver;
       lineVer[puz.height + (cell % puz.width)] = ver;
+      lineHash[(cell / puz.width) | 0] ^= mixRow[phase[cell]][cell];
+      lineHash[puz.height + (cell % puz.width)] ^= mixCol[phase[cell]][cell];
+      lineHash2[(cell / puz.width) | 0] ^= mixRow2[phase[cell]][cell];
+      lineHash2[puz.height + (cell % puz.width)] ^= mixCol2[phase[cell]][cell];
+      work.used += 3;
     }
     levelStart.length = level + 1;
     decisionLevel = level;
     lineQueue.length = 0;
+    lineQueueHead = 0;
     inLineQ.fill(0);
     conflict = null;
     // Lines left unsolved when a conflict interrupted propagation are
@@ -707,7 +1100,7 @@ function search(puz, state, work, hint, salt, assumptions, assumptionsAsDecision
     for (;;) {
       const pending = [];
       for (const q of reasonLits) {
-        work.used += 4;
+        work.used += 8;
         const cell = q >> 1;
         if (seen[cell]) continue;
         const lvl = levelOf[cell];
@@ -750,25 +1143,26 @@ function search(puz, state, work, hint, salt, assumptions, assumptionsAsDecision
   // the clues alone. Smaller nogoods prune far more.
   function minimizeLearnt(learnt) {
     if (learnt.length <= 2 || learnt.length > 24) return learnt;
-    const inLearnt = new Set();
-    for (const q of learnt) inLearnt.add(q >> 1);
-    const memo = new Map();
+    minGen++;
+    const gen = minGen;
+    for (const q of learnt) minInStamp[q >> 1] = gen;
     let calls = 0;
     const redundant = (cell, depth) => {
-      work.used += 4;
+      work.used += 8;
       if (++calls > 300) return false;
-      if (memo.has(cell)) return memo.get(cell);
+      if (minMemoStamp[cell] === gen) return minMemoVal[cell] === 1;
       if (depth > 64) return false;
       const reason = tReason[trailPos[cell]];
-      if (reason === null) { memo.set(cell, false); return false; }
+      if (reason === null) { minMemoStamp[cell] = gen; minMemoVal[cell] = 0; return false; }
       let ok = true;
       for (const r of reason) {
         const rc = r >> 1;
-        if (inLearnt.has(rc)) continue;
+        if (minInStamp[rc] === gen) continue;
         if (levelOf[rc] === 0 && tReason[trailPos[rc]] !== null && !tainted[rc]) continue;
         if (!redundant(rc, depth + 1)) { ok = false; break; }
       }
-      memo.set(cell, ok);
+      minMemoStamp[cell] = gen;
+      minMemoVal[cell] = ok ? 1 : 0;
       return ok;
     };
     const out = [learnt[0]];
@@ -806,9 +1200,12 @@ function search(puz, state, work, hint, salt, assumptions, assumptionsAsDecision
     if (lits.length > 1 || levelOf[assertCell] > 0 || tReason[trailPos[assertCell]] === null) {
       // LBD: distinct decision levels in the nogood — low-LBD ("glue")
       // nogoods are the ones worth keeping and restarting around.
-      const levels = new Set();
-      for (const q of lits) levels.add(levelOf[q >> 1]);
-      const lbd = levels.size;
+      lbdGen++;
+      let lbd = 0;
+      for (const q of lits) {
+        const lv = levelOf[q >> 1];
+        if (lbdStamp[lv] !== lbdGen) { lbdStamp[lv] = lbdGen; lbd++; }
+      }
       const id = S.nogoods.length;
       S.nogoods.push({ lits: Int32Array.from(lits), lbd });
       watches[lits[0]].push(id);
@@ -848,8 +1245,12 @@ function search(puz, state, work, hint, salt, assumptions, assumptionsAsDecision
   // nogoods, keeping those nogoods valid for later slices). Guided
   // assumptions (a best partial grid) become ordinary decision levels: a
   // refuted assumption just teaches a nogood and the dive continues.
+  // Load the proven base grid first (clue consequences committed by
+  // earlier slices); watches fire during these assigns, so unit nogoods
+  // force their cells before line propagation even starts.
+  for (let i = 0; i < N; i++) if (state.grid[i] !== UNKNOWN && grid[i] === UNKNOWN) assign(i, state.grid[i], EMPTY_REASON);
   for (let li = 0; li < L; li++) enqueueLine(li);
-  propagateAll();
+  if (!conflict) propagateAll();
   if (conflict) return null;
   // Level-0 closure under clues + learned nogoods: cells forced here are
   // implied for every later slice, so local search can fix them too.
@@ -860,10 +1261,17 @@ function search(puz, state, work, hint, salt, assumptions, assumptionsAsDecision
     targetUnknowns = state.best.unknowns;
     const order = [];
     for (let i = 0; i < N; i++) if (assumptions[i] !== UNKNOWN && grid[i] === UNKNOWN) order.push(i);
-    order.sort((a, b) => S.activity[b] - S.activity[a] || a - b);
+    // Most-confident assumptions first, grouped into a few decision
+    // levels by confidence tier: one level per assumption would make
+    // every learned nogood span dozens of levels (high LBD, pruned),
+    // while tiered levels keep nogoods compact and assertable.
+    if (state.bp) order.sort((a, b) => Math.abs(state.bp.belief[b]) - Math.abs(state.bp.belief[a]) || S.activity[b] - S.activity[a] || a - b);
+    else order.sort((a, b) => S.activity[b] - S.activity[a] || a - b);
+    let curTier = Infinity;
     for (const i of order) {
       if (grid[i] !== UNKNOWN) continue;
-      newLevel();
+      const tier = state.bp ? Math.floor(Math.abs(state.bp.belief[i]) / 3) : 0;
+      if (tier !== curTier) { newLevel(); curTier = tier; }
       assign(i, assumptions[i], null);
       if (!conflict) propagateAll();
       if (conflict) {
@@ -891,6 +1299,19 @@ function search(puz, state, work, hint, salt, assumptions, assumptionsAsDecision
   }
   if (unknowns < state.best.unknowns) { state.best.grid = grid.slice(); state.best.unknowns = unknowns; }
   entryUnknowns = unknowns;
+
+  // BP guidance for hard cores: beliefs recomputed here and at restarts
+  // drive branching, probing order, and phase saving. Small puzzles keep
+  // the plain v1 behavior (propagation and probing already finish them).
+  let bpActive = false;
+  let bpUnknownsAtRun = Infinity;
+  if (entryUnknowns > 250) {
+    if (runBP(puz, state, grid, work)) {
+      bpActive = true;
+      bpUnknownsAtRun = unknowns;
+      for (let i = 0; i < N; i++) if (grid[i] === UNKNOWN) phase[i] = state.bp.val[i];
+    }
+  }
 
   const lineUnknowns = new Int32Array(L);
   const refreshLineUnknowns = () => {
@@ -922,21 +1343,31 @@ function search(puz, state, work, hint, salt, assumptions, assumptionsAsDecision
     let branchGainE = 0;
     probedCells.length = 0;
     const phaseWork0 = work.used;
-    const phaseWorkCap = unknowns < 300 ? Infinity : entryUnknowns < 2500 ? 8000000 : 2000000;
-    const probeCap = decisionLevel === 0 || unknowns < 300 ? 2000 : (unknowns > 2500 ? 250 : unknowns > 1200 ? 500 : 1400);
+    const phaseWorkCap = unknowns < 300 ? Infinity : entryUnknowns < 2500 ? 8000000 : 4000000;
+    const probeCap = decisionLevel === 0 || unknowns < 300 ? 2000 : (unknowns > 2500 ? 400 : unknowns > 1200 ? 700 : 1400);
     for (let pass = 0; pass < 8; pass++) {
       refreshLineUnknowns();
+      // Only cells whose lines changed since their last probe can force
+      // anything new; filtering them out before the sort keeps the same
+      // probe order at a fraction of the cost.
       const order = [];
-      for (let cell = 0; cell < N; cell++) if (grid[cell] === UNKNOWN) order.push(cell);
-      order.sort((a, b) => {
-        const ra = lineUnknowns[(a / puz.width) | 0];
-        const ca = lineUnknowns[puz.height + (a % puz.width)];
-        const rb = lineUnknowns[(b / puz.width) | 0];
-        const cb = lineUnknowns[puz.height + (b % puz.width)];
-        const ka = Math.min(ra, ca) * 1024 + ra + ca;
-        const kb = Math.min(rb, cb) * 1024 + rb + cb;
-        return ka - kb || S.activity[b] - S.activity[a] || tieOf2(a, saltNow) - tieOf2(b, saltNow);
-      });
+      for (let cell = 0; cell < N; cell++) {
+        if (grid[cell] !== UNKNOWN) continue;
+        const rowLine = (cell / puz.width) | 0;
+        const colLine = puz.height + (cell % puz.width);
+        if (lineVer[rowLine] <= cellStamp[cell] && lineVer[colLine] <= cellStamp[cell]) continue;
+        order.push(cell);
+      }
+      // One Float64 sort key per cell (belief, then constraint key, then
+      // clamped activity): the comparator becomes a single subtraction.
+      for (const cell of order) {
+        const r = lineUnknowns[(cell / puz.width) | 0];
+        const c = lineUnknowns[puz.height + (cell % puz.width)];
+        const ka = Math.min(r, c) * 1024 + r + c;
+        kaArr[cell] = (bpActive ? -Math.abs(state.bp.belief[cell]) * 1099511627776 : 0)
+          + ka * 1048576 - Math.min(S.activity[cell], 1048575);
+      }
+      order.sort((a, b) => kaArr[a] - kaArr[b] || tieOf2(a, saltNow) - tieOf2(b, saltNow));
       let forcedThisPass = 0;
       let probed = 0;
       branchCell = -1;
@@ -952,6 +1383,7 @@ function search(puz, state, work, hint, salt, assumptions, assumptionsAsDecision
         const implied = [null, null];
         const gains = [0, 0];
         let contradicted = false;
+        const probeBaseLevel = decisionLevel;
         for (let vi = 0; vi < 2; vi++) {
           const v = vi === 0 ? FILLED : EMPTY;
           const savedLevel = decisionLevel;
@@ -986,6 +1418,7 @@ function search(puz, state, work, hint, salt, assumptions, assumptionsAsDecision
           if (inE.get(idx) === implied[0][t + 1] && grid[idx] === UNKNOWN) {
             newLevel();
             assign(idx, implied[0][t + 1], null);
+            if (probeBaseLevel === 0 && level0Clean) probeProven.push(idx, implied[0][t + 1]);
             forcedHere = true;
             if (!conflict) propagateAll();
             if (conflict) {
@@ -1134,40 +1567,59 @@ function search(puz, state, work, hint, salt, assumptions, assumptionsAsDecision
   // without touching the others.
   function branchDecision(saltNow, probeInfo) {
     refreshLineUnknowns();
-    const parent = new Int32Array(N).fill(-1);
-    const find = (a) => {
-      let root = a;
-      while (parent[root] !== root) root = parent[root];
-      while (parent[a] !== root) { const nxt = parent[a]; parent[a] = root; a = nxt; }
-      return root;
-    };
-    for (let i = 0; i < N; i++) if (grid[i] === UNKNOWN) parent[i] = i;
-    for (const line of puz.lines) {
-      if (lineUnknowns[line.id] < 2) continue;
-      let first = -1;
-      for (let i = 0; i < line.cells.length; i++) {
-        const idx = line.cells[i];
-        if (grid[idx] !== UNKNOWN) continue;
-        if (first < 0) first = idx;
-        else {
-          const ra = find(first);
-          const rb = find(idx);
-          if (ra !== rb) parent[rb] = ra;
+    // The focus component is cached across decisions: assignments only
+    // shrink it, so recompute components only when it is exhausted or
+    // mostly solved. A stale focus is still a sound branching
+    // restriction — components are independent, and branching inside a
+    // union of them just postpones the split.
+    let focusLeft = 0;
+    for (const i of focusCells) if (grid[i] === UNKNOWN) focusLeft++;
+    if (focusLeft === 0 || focusLeft * 4 < focusCells.length) {
+      const parent = new Int32Array(N).fill(-1);
+      const find = (a) => {
+        let root = a;
+        while (parent[root] !== root) root = parent[root];
+        while (parent[a] !== root) { const nxt = parent[a]; parent[a] = root; a = nxt; }
+        return root;
+      };
+      for (let i = 0; i < N; i++) if (grid[i] === UNKNOWN) parent[i] = i;
+      for (const line of puz.lines) {
+        if (lineUnknowns[line.id] < 2) continue;
+        let first = -1;
+        for (let i = 0; i < line.cells.length; i++) {
+          const idx = line.cells[i];
+          if (grid[idx] !== UNKNOWN) continue;
+          if (first < 0) first = idx;
+          else {
+            const ra = find(first);
+            const rb = find(idx);
+            if (ra !== rb) parent[rb] = ra;
+          }
+        }
+      }
+      const compSize = new Map();
+      for (let i = 0; i < N; i++) {
+        if (grid[i] !== UNKNOWN) continue;
+        const r = find(i);
+        compSize.set(r, (compSize.get(r) ?? 0) + 1);
+      }
+      let focusRoot = -1;
+      let focusSize = Infinity;
+      for (const [r, sz] of compSize) {
+        if (sz < focusSize || (sz === focusSize && r < focusRoot)) { focusSize = sz; focusRoot = r; }
+      }
+      focusGen++;
+      focusCells = [];
+      if (focusRoot >= 0) {
+        for (let i = 0; i < N; i++) {
+          if (grid[i] === UNKNOWN && find(i) === focusRoot) {
+            focusMark[i] = focusGen;
+            focusCells.push(i);
+          }
         }
       }
     }
-    const compSize = new Map();
-    for (let i = 0; i < N; i++) {
-      if (grid[i] !== UNKNOWN) continue;
-      const r = find(i);
-      compSize.set(r, (compSize.get(r) ?? 0) + 1);
-    }
-    let focusRoot = -1;
-    let focusSize = Infinity;
-    for (const [r, sz] of compSize) {
-      if (sz < focusSize || (sz === focusSize && r < focusRoot)) { focusSize = sz; focusRoot = r; }
-    }
-    const inFocus = (idx) => focusRoot >= 0 && grid[idx] === UNKNOWN && find(idx) === focusRoot;
+    const inFocus = (idx) => focusMark[idx] === focusGen && grid[idx] === UNKNOWN;
     const candidates = [];
     for (const line of puz.lines) {
       if (lineUnknowns[line.id] < 2) continue;
@@ -1280,15 +1732,27 @@ function search(puz, state, work, hint, salt, assumptions, assumptionsAsDecision
       if (conflict) return learnAndBackjump();
       return true;
     }
-    // Cell branching: the most active unknown cell (VSIDS), with the
-    // probing winner as a strong contender; phase saving picks the value.
-    // In the endgame (few unknowns left) the probing winner with the hint
-    // value is the most reliable guide.
+    // Cell branching: with BP beliefs, branch on the most confident
+    // unknown cell in the focus component (activity and probing gains
+    // break ties) and take the belief's value — confident cells are
+    // right ~99% of the time, so the dive goes deep and propagation
+    // strengthens as the grid fills. Without BP, the most active cell
+    // (VSIDS) with the probing winner as a strong contender; phase
+    // saving picks the value. In the endgame (few unknowns left) the
+    // probing winner with the hint value is the most reliable guide.
     let cell = -1;
     let endgame = false;
     if (unknowns < 400 && probeInfo.branchCell >= 0 && grid[probeInfo.branchCell] === UNKNOWN) {
       cell = probeInfo.branchCell;
       endgame = true;
+    }
+    if (cell < 0 && bpActive) {
+      let bestScore = -1;
+      for (let i = 0; i < N; i++) {
+        if (!inFocus(i)) continue;
+        const sc = Math.abs(state.bp.belief[i]) * 8192 + Math.min(S.activity[i], 4095) + (i === probeInfo.branchCell ? 4096 : 0);
+        if (sc > bestScore) { bestScore = sc; cell = i; }
+      }
     }
     if (cell < 0 && rng() < 0.02) {
       const unknownsList = [];
@@ -1316,7 +1780,9 @@ function search(puz, state, work, hint, salt, assumptions, assumptionsAsDecision
       if (gainCell >= 0 && Math.min(gainF[gainCell], gainE[gainCell]) >= 3) cell = gainCell;
     }
     if (cell < 0) return true;
-    const v = endgame && hint ? hint[cell] : (targetPhase[cell] !== UNKNOWN ? targetPhase[cell] : (phase[cell] !== UNKNOWN ? phase[cell] : (hint ? hint[cell] : FILLED)));
+    const v = bpActive && state.bp.belief[cell] !== 0 ? state.bp.val[cell]
+      : endgame && hint ? hint[cell]
+      : (targetPhase[cell] !== UNKNOWN ? targetPhase[cell] : (phase[cell] !== UNKNOWN ? phase[cell] : (hint ? hint[cell] : FILLED)));
     newLevel();
     assign(cell, v, null);
     if (!conflict) propagateAll();
@@ -1326,7 +1792,7 @@ function search(puz, state, work, hint, salt, assumptions, assumptionsAsDecision
 
   while (true) {
     if (work.used > work.cap) throw BUDGET;
-    if (unknowns === 0) {
+    if (unknowns <= 0) {
       // Final check: every line must actually be satisfied before this
       // grid counts as a solution.
       for (let li = 0; li < L; li++) enqueueLine(li);
@@ -1337,7 +1803,7 @@ function search(puz, state, work, hint, salt, assumptions, assumptionsAsDecision
     }
     // Record the best grid and target phases only for consistent partial
     // assignments (propagation drained, no pending conflict).
-    if (!conflict && lineQueue.length === 0) {
+    if (!conflict && lineQueueHead >= lineQueue.length) {
       if (unknowns < state.best.unknowns) { state.best.grid = grid.slice(); state.best.unknowns = unknowns; }
       if (unknowns < targetUnknowns) {
         targetUnknowns = unknowns;
@@ -1347,8 +1813,8 @@ function search(puz, state, work, hint, salt, assumptions, assumptionsAsDecision
     const saltNow = salt * 131 + restartIdx;
     const probeInfo = probingPhase(saltNow);
     if (probeInfo.dead) return null;
-    if (unknowns === 0) continue;
-    if (!conflict && lineQueue.length === 0 && unknowns < state.best.unknowns) { state.best.grid = grid.slice(); state.best.unknowns = unknowns; }
+    if (unknowns <= 0) continue;
+    if (!conflict && lineQueueHead >= lineQueue.length && unknowns < state.best.unknowns) { state.best.grid = grid.slice(); state.best.unknowns = unknowns; }
     if (probeInfo.forcedAny) continue;
     if (unknowns > 600) {
       const nested = nestedProbingPhase(probeInfo);
@@ -1375,6 +1841,13 @@ function search(puz, state, work, hint, salt, assumptions, assumptionsAsDecision
       restartIdx++;
       conflictsAtRestart = S.conflicts;
       rng = mulberry32((state.seedBase + Math.imul(salt * 131 + restartIdx + 1, 0x9e3779b9)) >>> 0);
+      // Refresh beliefs on the post-restart level-0 grid: learned nogoods
+      // have forced new cells since the last run, so beliefs sharpen.
+      // Recomputing every restart would let BP eat the slice; refresh
+      // when the grid has moved materially or every other restart.
+      if (bpActive && (restartIdx % 2 === 1 || unknowns < bpUnknownsAtRun * 0.85)) {
+        if (runBP(puz, state, grid, work)) bpUnknownsAtRun = unknowns;
+      }
     }
   }
 }
@@ -1386,8 +1859,16 @@ function search(puz, state, work, hint, salt, assumptions, assumptionsAsDecision
 function lineCosts(line, grid, fixed, work) {
   const { cells, onF, onE, accept, nStates, costF, costB, Fcost, Ecost, active, activeLen } = line;
   const n = cells.length;
-  costF.fill(INF);
-  costB.fill(INF);
+  // Clear only the entries the previous call set (tracked by the active
+  // lists); filling both tables would cost more than the DP itself.
+  for (let i = 0; i <= n; i++) {
+    const base = i * nStates;
+    for (let q = 0; q < activeLen[i]; q++) {
+      const s = active[base + q];
+      costF[base + s] = INF;
+      costB[base + s] = INF;
+    }
+  }
   activeLen.fill(0);
   costF[0] = 0;
   active[0] = 0;
@@ -1496,7 +1977,7 @@ function flipDelta(line, i, a) {
 // once). Applies the completion when the weighted delta improves (or
 // occasionally when it ties). Returns true when applied.
 function repairLine(puz, line, grid, fixed, weights, work, rng) {
-  const { cells, onF, onE, accept, nStates, costF } = line;
+  const { cells, onF, onE, accept, nStates, repBuf: costF } = line;
   const n = cells.length;
   const pcF = new Int32Array(n);
   const pcE = new Int32Array(n);
@@ -1575,6 +2056,7 @@ function repairLine(puz, line, grid, fixed, weights, work, rng) {
 // Fill one row with a valid completion respecting fixed cells, choosing
 // freely between feasible values with the PRNG (restart diversity).
 function constructRow(line, grid, fixed, rng, work) {
+  line.fbValid = false; // this rebuilds the shared F/B tables under fixed[] semantics
   const { cells, onF, onE, accept, nStates, F, B, fbActive, fbActiveLen } = line;
   const n = cells.length;
   for (let i = 0; i <= n; i++) {
@@ -1636,9 +2118,9 @@ function constructRow(line, grid, fixed, rng, work) {
     let canE = false;
     for (const s of cur) {
       const tf = onF[s];
-      if (tf >= 0 && B[bj + tf]) canF = true;
+      if (tf >= 0 && F[bj + tf] && B[bj + tf]) canF = true;
       const te = onE[s];
-      if (te >= 0 && B[bj + te]) canE = true;
+      if (te >= 0 && F[bj + te] && B[bj + te]) canE = true;
     }
     let v;
     if (fixed[idx]) v = grid[idx];
@@ -1707,7 +2189,12 @@ function minConflicts(puz, baseGrid, fixed, work, seedBase, mcBest, opts = {}) {
     restart++;
     weights.fill(1);
     const grid = new Int8Array(N);
-    if (!freshOnly && restart % 3 === 0 && mcBest.grid) {
+    if (opts.startGrid && restart === 1) {
+      // Polish mode: start from a near-solution (BP majority) and let
+      // min-conflicts repair the remaining violated lines.
+      grid.set(opts.startGrid);
+      for (const line of puz.lines) lineCosts(line, grid, fixed, work);
+    } else if (!freshOnly && restart % 3 === 0 && mcBest.grid) {
       // Iterated local search: perturb the best grid seen so far.
       grid.set(mcBest.grid);
       for (const line of puz.lines) lineCosts(line, grid, fixed, work);
@@ -1868,6 +2355,7 @@ function newJobState(puz) {
     mcBest: { grid: null, cost: Infinity, pool: [] },
     mcUsed: 0,
     search: { nogoods: [], activity: new Float64Array(N), bump: 1, conflicts: 0 },
+    bp: null,
     seedBase: puzzleSeed(puz),
     solvedGrid: null,
     initUsed: work.used,
@@ -1945,10 +2433,45 @@ function runSlices(puz, state, cap, slices) {
       const res = minConflicts(puz, state.grid, state.fixed, work, state.seedBase + s.salt * 7919, state.mcBest, opts);
       state.mcUsed += work.used - before;
       if (res) { state.solvedGrid = res; return work.used; }
+    } else if (s.kind === 'mcpolish') {
+      // Freeze the cells BP is sure about and let local search repair
+      // the ambiguous tail: on cores where exact search thrashes, a
+      // handful of flips often closes the last violated lines.
+      if (!state.bp || work.used >= work.cap) continue;
+      const N = puz.width * puz.height;
+      const base = new Int8Array(N);
+      const fixed = new Uint8Array(N);
+      for (let i = 0; i < N; i++) {
+        if (state.grid[i] !== UNKNOWN) { base[i] = state.grid[i]; fixed[i] = 1; }
+        else {
+          base[i] = state.bp.val[i];
+          if (Math.abs(state.bp.belief[i]) >= 5) fixed[i] = 1;
+        }
+      }
+      const res = minConflicts(puz, base, fixed, work, state.seedBase + s.salt * 7919, state.mcBest, { startGrid: base, maxSteps: 20000, maxSince: 2500 });
+      if (res) { state.solvedGrid = res; return work.used; }
     } else {
       if (work.used >= work.cap) continue;
       let assumptions = null;
-      if (s.kind === 'assume') {
+      if (s.kind === 'bp') {
+        // BP decimation first: fix the confident cells and propagate. The
+        // decimated grid becomes refutable assumptions for CDCL, so the
+        // rare wrong fixings are learned away instead of poisoning the
+        // slice. When decimation itself contradicts, fall back to the
+        // raw confident cells as assumptions.
+        const dec = bpDecimate(puz, state, s.threshold ?? 4, work, s.fromBest ?? false);
+        if (dec) {
+          assumptions = dec;
+          let unk = 0;
+          for (let i = 0; i < dec.length; i++) if (dec[i] === UNKNOWN) unk++;
+          if (unk === 0) { state.solvedGrid = dec; return work.used; }
+        } else if (state.bp) {
+          assumptions = new Int8Array(state.grid.length);
+          for (let i = 0; i < assumptions.length; i++) {
+            if (state.grid[i] === UNKNOWN && Math.abs(state.bp.belief[i]) >= (s.threshold ?? 4)) assumptions[i] = state.bp.val[i];
+          }
+        }
+      } else if (s.kind === 'assume') {
         const ag = agreementGrid(state);
         if (ag) assumptions = ag.agree;
       } else if (s.kind === 'best' && state.best.grid) {
@@ -1956,9 +2479,11 @@ function runSlices(puz, state, cap, slices) {
         // far and spend the whole slice on its remaining core.
         assumptions = state.best.grid;
       }
-      const hint = hintGrid(state);
+      // A near-zero-cost local-search grid is a sharper phase hint than
+      // raw BP beliefs; otherwise BP beliefs win.
+      const hint = state.mcBest.grid && state.mcBest.cost <= 24 ? state.mcBest.grid : state.bp ? state.bp.val : hintGrid(state);
       try {
-        const res = search(puz, state, work, hint, s.salt, assumptions, s.kind === 'best' || s.kind === 'assume');
+        const res = search(puz, state, work, hint, s.salt, assumptions, s.kind === 'best' || s.kind === 'assume' || s.kind === 'bp');
         if (state.dl0Grid) {
           for (let i = 0; i < state.grid.length; i++) {
             if (state.dl0Grid[i] !== UNKNOWN && state.grid[i] === UNKNOWN) {
@@ -2056,7 +2581,7 @@ function main() {
   // that made the most progress (fewest unknowns left per cell), since a
   // puzzle near completion is the cheapest next point. Each pass uses a
   // fresh salt so the search explores differently.
-  for (let pass = 2; pass <= 5; pass++) {
+  for (let pass = 2; pass <= 6; pass++) {
     let unsolved = order.filter((job) => job.state && !job.state.solvedGrid);
     if (unsolved.length === 0) break;
     // The 40-50 band is the cheapest next point after the small puzzles:
@@ -2072,13 +2597,15 @@ function main() {
         (b.puz.width * b.puz.height) - (a.puz.width * a.puz.height) ||
         (a.id < b.id ? -1 : 1);
     });
-    const weights = unsolved.map((_, i) => Math.pow(0.55, i));
+    const weights = unsolved.map((_, i) => Math.pow(0.75, i));
     const wSum = weights.reduce((x, y) => x + y, 0);
     const slices = [
-      { kind: 'assume', frac: 0.25, salt: pass },
-      { kind: 'mc', mode: 'pool', frac: 0.1, salt: pass },
-      { kind: 'best', frac: 0.25, salt: pass },
-      { kind: 'dfs', frac: 0.3, salt: pass },
+      { kind: 'bp', threshold: 4, frac: 0.2, salt: pass },
+      { kind: 'bp', threshold: 4, fromBest: true, frac: 0.2, salt: pass + 40 },
+      { kind: 'bp', threshold: 2, frac: 0.14, salt: pass + 20 },
+      { kind: 'mcpolish', frac: 0.08, salt: pass + 60 },
+      { kind: 'assume', frac: 0.13, salt: pass },
+      { kind: 'best', frac: 0.15, salt: pass },
       { kind: 'dfs', frac: 0.1, salt: pass + 10 },
     ];
     for (let i = 0; i < unsolved.length; i++) {
