@@ -31,7 +31,7 @@ const EMPTY = 2;
 // under the 60 s wall even if every puzzle burns its full cap on a slower
 // grader. Pass 1 gives each puzzle an area-scaled cap; pass 2 shares what
 // the solved puzzles left behind among the unsolved ones.
-const GLOBAL_WORK_CAP = 1050000000;
+const GLOBAL_WORK_CAP = 1200000000;
 const PASS1_PER_AREA = 70000;
 const PASS1_MAX = 170000000;
 // Cumulative local-search cap per puzzle: past this, extra flips barely
