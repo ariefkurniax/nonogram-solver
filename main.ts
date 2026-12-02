@@ -31,7 +31,13 @@ const EMPTY = 2;
 // under the 60 s wall even if every puzzle burns its full cap on a slower
 // grader. Pass 1 gives each puzzle an area-scaled cap; pass 2 shares what
 // the solved puzzles left behind among the unsolved ones.
-const GLOBAL_WORK_CAP = 1950000000;
+// Passes 1-7 share PHASE1_CAP exactly as the round-3 candidate did;
+// pass 8 (below) may spend the extra GLOBAL_WORK_CAP - PHASE1_CAP on
+// large puzzles still unsolved after pass 7, with a v2-style recipe
+// for trajectory diversity. Because passes 1-7 see identical caps,
+// every solve they already produce is preserved byte for byte.
+const PHASE1_CAP = 1950000000;
+const GLOBAL_WORK_CAP = 2150000000;
 const PASS1_PER_AREA = 70000;
 const PASS1_MAX = 170000000;
 // Cumulative local-search cap per puzzle: past this, extra flips barely
@@ -4661,7 +4667,7 @@ function main() {
     if (!job.state || job.state.solvedGrid) continue;
     const area = job.puz.width * job.puz.height;
     const large = area >= 3000;
-    const cap = Math.min(large ? PASS1_LARGE_CAP : PASS1_PER_AREA * area, PASS1_MAX, GLOBAL_WORK_CAP - globalUsed);
+    const cap = Math.min(large ? PASS1_LARGE_CAP : PASS1_PER_AREA * area, PASS1_MAX, PHASE1_CAP - globalUsed);
     if (cap <= 0) break;
     try {
       globalUsed += runSlices(job.puz, job.state, cap, large ? PASS1_LARGE : PASS1);
@@ -4672,16 +4678,24 @@ function main() {
   // that made the most progress (fewest unknowns left per cell), since a
   // puzzle near completion is the cheapest next point. Each pass uses a
   // fresh salt so the search explores differently.
-  for (let pass = 2; pass <= 7; pass++) {
+  for (let pass = 2; pass <= 8; pass++) {
     let unsolved = order.filter((job) => job.state && !job.state.solvedGrid);
     if (unsolved.length === 0) break;
+    // Pass 8 is a diversity pass for large puzzles only: it runs the
+    // v2-style recipe (coarse BP decimation + assume/best/dfs) with
+    // fresh salts on the state passes 1-7 built, funded solely by
+    // the cap headroom above PHASE1_CAP.
+    if (pass === 8) {
+      unsolved = unsolved.filter((job) => job.puz.width * job.puz.height >= 3000);
+      if (unsolved.length === 0) break;
+    }
     // The 40-50 band is the cheapest next point after the small puzzles:
     // give it first claim on pass-2 budget before the 60-70 band.
     if (pass === 2) {
       const mid = unsolved.filter((job) => job.puz.width * job.puz.height < 3000);
       if (mid.length > 0) unsolved = mid;
     }
-    const remaining = GLOBAL_WORK_CAP - globalUsed;
+    const remaining = (pass === 8 ? GLOBAL_WORK_CAP : PHASE1_CAP) - globalUsed;
     if (remaining <= 0) break;
     unsolved.sort((a, b) => {
       return a.state.best.unknowns - b.state.best.unknowns ||
@@ -4701,12 +4715,20 @@ function main() {
     // letting pass 2 consume everything starves exactly that loop.
     // Three funded passes beat five starved ones: the repair loop
     // needs contiguous budget to iterate.
-    const passBudget = pass === 7 ? remaining : Math.floor(remaining * (pass === 2 ? 0.38 : pass === 3 ? 0.5 : pass === 4 ? 0.55 : pass === 5 ? 0.6 : 0.7));
+    const passBudget = pass >= 7 ? remaining : Math.floor(remaining * (pass === 2 ? 0.38 : pass === 3 ? 0.5 : pass === 4 ? 0.55 : pass === 5 ? 0.6 : 0.7));
     // Pass 2 collapses the bulk with coarse decimation; later passes
     // fight over a stubborn core, where fewer and bigger slices win:
     // fine decimation and the cleanup search each need real budget, and
     // splitting a small pass cap seven ways starves both.
-    const slices = pass === 2 ? [
+    const slices = pass === 8 ? [
+      { kind: 'bp', threshold: 4, frac: 0.2, salt: pass },
+      { kind: 'bp', threshold: 4, fromBest: true, frac: 0.2, salt: pass + 40 },
+      { kind: 'bp', threshold: 2, frac: 0.14, salt: pass + 20 },
+      { kind: 'mcpolish', frac: 0.08, salt: pass + 60 },
+      { kind: 'assume', frac: 0.13, salt: pass },
+      { kind: 'best', frac: 0.15, salt: pass },
+      { kind: 'dfs', frac: 0.1, salt: pass + 10 },
+    ] : pass === 2 ? [
       { kind: 'bp', threshold: 4, frac: 0.3, salt: pass },
       { kind: 'bp', threshold: 4, fromBest: true, frac: 0.26, salt: pass + 40 },
       { kind: 'comp', frac: 0.16, salt: pass * 53 },
@@ -4727,7 +4749,7 @@ function main() {
     ];
     for (let i = 0; i < unsolved.length; i++) {
       const job = unsolved[i];
-      const left = GLOBAL_WORK_CAP - globalUsed;
+      const left = (pass === 8 ? GLOBAL_WORK_CAP : PHASE1_CAP) - globalUsed;
       if (left <= 0) break;
       const cap = Math.min(left, Math.floor((passBudget * weights[i]) / wSum));
       if (cap <= 0) continue;
