@@ -37,7 +37,7 @@ const EMPTY = 2;
 // for trajectory diversity. Because passes 1-7 see identical caps,
 // every solve they already produce is preserved byte for byte.
 const PHASE1_CAP = 1950000000;
-const GLOBAL_WORK_CAP = 2150000000;
+const GLOBAL_WORK_CAP = 2300000000;
 const PASS1_PER_AREA = 70000;
 const PASS1_MAX = 170000000;
 // Cumulative local-search cap per puzzle: past this, extra flips barely
@@ -4670,7 +4670,9 @@ function main() {
     const cap = Math.min(large ? PASS1_LARGE_CAP : PASS1_PER_AREA * area, PASS1_MAX, PHASE1_CAP - globalUsed);
     if (cap <= 0) break;
     try {
-      globalUsed += runSlices(job.puz, job.state, cap, large ? PASS1_LARGE : PASS1);
+      const used1 = runSlices(job.puz, job.state, cap, large ? PASS1_LARGE : PASS1);
+      globalUsed += used1;
+      job.spent = used1;
     } catch { /* keep the best grid found so far */ }
     writeOut(job);
   }
@@ -4715,7 +4717,10 @@ function main() {
     // letting pass 2 consume everything starves exactly that loop.
     // Three funded passes beat five starved ones: the repair loop
     // needs contiguous budget to iterate.
-    const passBudget = pass >= 7 ? remaining : Math.floor(remaining * (pass === 2 ? 0.38 : pass === 3 ? 0.5 : pass === 4 ? 0.55 : pass === 5 ? 0.6 : 0.7));
+    // When a stalled large puzzle will get a replay after pass 8,
+    // hold back 40% of the pass-8 budget for it.
+    const replayPending = pass === 8 && unsolved.some((job) => (job.stallCount || 0) >= 2 && job.puz.width * job.puz.height >= 3000);
+    const passBudget = pass === 8 && replayPending ? Math.floor(remaining * 0.6) : pass >= 7 ? remaining : Math.floor(remaining * (pass === 2 ? 0.38 : pass === 3 ? 0.5 : pass === 4 ? 0.55 : pass === 5 ? 0.6 : 0.7));
     // Pass 2 collapses the bulk with coarse decimation; later passes
     // fight over a stubborn core, where fewer and bigger slices win:
     // fine decimation and the cleanup search each need real budget, and
@@ -4751,14 +4756,65 @@ function main() {
       const job = unsolved[i];
       const left = (pass === 8 ? GLOBAL_WORK_CAP : PHASE1_CAP) - globalUsed;
       if (left <= 0) break;
-      const cap = Math.min(left, Math.floor((passBudget * weights[i]) / wSum));
+      let cap = Math.min(left, Math.floor((passBudget * weights[i]) / wSum));
       if (cap <= 0) continue;
+      // Pass 8 phase A (v2-style) gets up to 380M per puzzle;
+      // anything beyond that is reserved for the replay phase.
+      if (pass === 8) cap = Math.min(cap, 380000000);
+      // A puzzle that has already burned >700M work and still
+      // holds a large core is grinding: cap its passes 5-7 so the
+      // budget survives for the pass-8 replay. Near-solved puzzles
+      // (few unknowns left) are exempt — they are close, and the
+      // repair passes finish them.
+      if (pass >= 5 && pass <= 7 && (job.spent || 0) > 700000000 && job.state.best.unknowns > 300) cap = Math.min(cap, 40000000);
       const bestBefore = job.state.best.unknowns;
       try {
-        globalUsed += runSlices(job.puz, job.state, cap, slices);
+        const used = runSlices(job.puz, job.state, cap, slices);
+        globalUsed += used;
+        job.spent = (job.spent || 0) + used;
       } catch { /* keep the best grid found so far */ }
       job.stalled = !job.state.solvedGrid && job.state.best.unknowns >= bestBefore;
+      job.stallCount = !job.state.solvedGrid && (bestBefore - job.state.best.unknowns) < Math.max(8, Math.floor(job.puz.width * job.puz.height * 0.01)) ? (job.stallCount || 0) + 1 : 0;
       writeOut(job);
+    }
+    if (pass === 8) {
+      // Replay phase: stalled large puzzles still unsolved after
+      // the v2-style pass get a fresh-state replay — coarse BP
+      // decimation with a large contiguous window collapses
+      // puzzles whose best partial is a dead end the repair loop
+      // and the v2-style slices both cycle on. Funded by the
+      // cap headroom above PHASE1_CAP plus whatever the
+      // cumulative-spend cap saved in passes 5-7.
+      const eligible = unsolved.filter((job) => job.state && !job.state.solvedGrid && (job.stallCount || 0) >= 2 && job.puz.width * job.puz.height >= 3000);
+      eligible.sort((a, b) => a.state.best.unknowns - b.state.best.unknowns || (a.id < b.id ? -1 : 1));
+      const eWeights = eligible.map((_, i) => Math.pow(0.6, i));
+      const eSum = eWeights.reduce((x, y) => x + y, 0);
+      for (let i = 0; i < eligible.length; i++) {
+        const job = eligible[i];
+        const leftNow = GLOBAL_WORK_CAP - globalUsed;
+        if (leftNow <= 0) break;
+        const replayCap = Math.min(leftNow, 420000000, Math.floor((leftNow * eWeights[i]) / eSum) + 200000000);
+        let fresh = null;
+        try { fresh = newJobState(job.puz); } catch { fresh = null; }
+        if (!fresh) continue;
+        globalUsed += fresh.initUsed;
+        let used = 0;
+        try {
+          used += runSlices(job.puz, fresh, Math.min(80000000, Math.floor(replayCap * 0.24)), PASS1_LARGE);
+          if (!fresh.solvedGrid) used += runSlices(job.puz, fresh, replayCap - used, [
+            { kind: 'bp', threshold: 4, frac: 0.5, salt: 8 },
+            { kind: 'bp', threshold: 4, fromBest: true, frac: 0.3, salt: 48 },
+            { kind: 'comp', frac: 0.1, salt: 424 },
+            { kind: 'dfs', frac: 0.1, salt: 18 },
+          ]);
+        } catch { /* keep the original state */ }
+        globalUsed += used;
+        if (fresh.solvedGrid) {
+          job.state.solvedGrid = fresh.solvedGrid;
+          job.state.best = fresh.best;
+          writeOut(job);
+        }
+      }
     }
   }
 }
